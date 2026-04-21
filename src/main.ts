@@ -124,6 +124,17 @@ async function main(): Promise<void> {
 
   const settings = configToSettings(config);
   const store = new JsonFileStore(settings);
+
+  // ── Invalidate stale SDK sessions on startup ──
+  // After a daemon restart, old SDK sessions are dead but bindings still
+  // reference them. Clearing sdkSessionId forces new session creation on
+  // the next message, preventing resume-of-dead-session hangs.
+  for (const binding of store.listChannelBindings()) {
+    if (binding.sdkSessionId) {
+      store.updateChannelBinding(binding.id, { sdkSessionId: '' });
+    }
+  }
+
   const pendingPerms = new PendingPermissions();
   const llm = await resolveProvider(config, pendingPerms);
   console.log(`[claude-to-im] Runtime: ${config.runtime}`);

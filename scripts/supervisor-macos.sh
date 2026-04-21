@@ -61,10 +61,27 @@ generate_plist() {
   local node_path
   node_path=$(command -v node)
 
-  mkdir -p "$PLIST_DIR"
-  local env_dict
-  env_dict=$(build_env_dict)
+  # Create wrapper script ONLY if it doesn't already exist.
+  # The wrapper handles env -i + config.env sourcing; overwriting it
+  # would destroy the user's customisations (CodeBuddy gateway, etc.).
+  local wrapper="${CTI_HOME}/start-bridge.sh"
+  if [ ! -f "$wrapper" ]; then
+    cat > "$wrapper" <<'WRAPPER'
+#!/bin/bash
+export HOME="/Users/muskxiang"
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.npm-global/bin"
+export LANG="zh_CN.UTF-8"
+WRAPPER
+    echo "cd \"${SKILL_DIR}\"" >> "$wrapper"
+    echo "exec \"${node_path}\" \"${SKILL_DIR}/dist/daemon.mjs\"" >> "$wrapper"
+    chmod +x "$wrapper"
+  fi
 
+  mkdir -p "$PLIST_DIR"
+
+  # EnvironmentVariables intentionally omitted — start-bridge.sh sources
+  # config.env directly (single source of truth) and uses env -i to avoid
+  # plist-injected vars conflicting with daemon.mjs's own config parser.
   cat > "$PLIST_FILE" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -75,8 +92,8 @@ generate_plist() {
 
     <key>ProgramArguments</key>
     <array>
-        <string>${node_path}</string>
-        <string>${SKILL_DIR}/dist/daemon.mjs</string>
+        <string>/bin/bash</string>
+        <string>${wrapper}</string>
     </array>
 
     <key>WorkingDirectory</key>
@@ -88,20 +105,13 @@ generate_plist() {
     <string>${LOG_FILE}</string>
 
     <key>RunAtLoad</key>
-    <false/>
+    <true/>
 
     <key>KeepAlive</key>
-    <dict>
-        <key>SuccessfulExit</key>
-        <false/>
-    </dict>
+    <true/>
 
     <key>ThrottleInterval</key>
-    <integer>10</integer>
-
-    <key>EnvironmentVariables</key>
-    <dict>
-${env_dict}    </dict>
+    <integer>30</integer>
 </dict>
 </plist>
 PLIST
@@ -113,7 +123,11 @@ supervisor_start() {
   launchctl bootout "gui/$(id -u)/$LAUNCHD_LABEL" 2>/dev/null || true
   generate_plist
   launchctl bootstrap "gui/$(id -u)" "$PLIST_FILE"
-  launchctl kickstart -k "gui/$(id -u)/$LAUNCHD_LABEL"
+  # NOTE: Do NOT use `kickstart -k` here.
+  # bootstrap + RunAtLoad:true already starts the process.
+  # Adding kickstart -k causes a race with KeepAlive:true —
+  # kickstart kills the RunAtLoad process, KeepAlive respawns it,
+  # AND kickstart spawns its own → two bridge instances → Telegram 409 Conflict.
 }
 
 supervisor_stop() {
