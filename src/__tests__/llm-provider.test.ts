@@ -26,7 +26,7 @@ function makeFakeController() {
 }
 
 function freshState(): StreamState {
-  return { hasReceivedResult: false, hasStreamedText: false, lastAssistantText: '' };
+  return { hasReceivedResult: false, hasStreamedText: false, lastAssistantText: '', lastMsgAt: 0, lastMsgType: '' };
 }
 
 // ── classifyAuthError ──
@@ -266,7 +266,7 @@ describe('catch block error suppression logic', () => {
   // the state conditions that drive its behavior.
 
   it('result received + exit code → should suppress (transport noise)', () => {
-    const state: StreamState = { hasReceivedResult: true, hasStreamedText: true, lastAssistantText: '' };
+    const state: StreamState = { hasReceivedResult: true, hasStreamedText: true, lastAssistantText: '', lastMsgAt: 0, lastMsgType: '' };
     const errorMsg = 'Claude Code process exited with code 1';
     const isTransportExit = errorMsg.includes('process exited with code');
 
@@ -276,7 +276,7 @@ describe('catch block error suppression logic', () => {
   });
 
   it('partial text + exit code (no result) → should NOT suppress (real crash)', () => {
-    const state: StreamState = { hasReceivedResult: false, hasStreamedText: true, lastAssistantText: '' };
+    const state: StreamState = { hasReceivedResult: false, hasStreamedText: true, lastAssistantText: '', lastMsgAt: 0, lastMsgType: '' };
     const errorMsg = 'Claude Code process exited with code 1';
     const isTransportExit = errorMsg.includes('process exited with code');
 
@@ -288,7 +288,7 @@ describe('catch block error suppression logic', () => {
     const state: StreamState = {
       hasReceivedResult: false,
       hasStreamedText: false,
-      lastAssistantText: 'Your organization does not have access to Claude',
+      lastAssistantText: 'Your organization does not have access to Claude', lastMsgAt: 0, lastMsgType: '',
     };
 
     // Case 2 condition: lastAssistantText must be a recognised auth/access error
@@ -300,7 +300,7 @@ describe('catch block error suppression logic', () => {
     const state: StreamState = {
       hasReceivedResult: false,
       hasStreamedText: false,
-      lastAssistantText: 'Here is my analysis of the code...',
+      lastAssistantText: 'Here is my analysis of the code...', lastMsgAt: 0, lastMsgType: '',
     };
 
     // Normal response text is not a recognised auth error — must fall through to error handling
@@ -309,7 +309,7 @@ describe('catch block error suppression logic', () => {
   });
 
   it('no streaming + no assistant text → should show full error', () => {
-    const state: StreamState = { hasReceivedResult: false, hasStreamedText: false, lastAssistantText: '' };
+    const state: StreamState = { hasReceivedResult: false, hasStreamedText: false, lastAssistantText: '', lastMsgAt: 0, lastMsgType: '' };
 
     const shouldSurface = !!state.lastAssistantText && classifyAuthError(state.lastAssistantText) !== false;
     const shouldSuppress = state.hasReceivedResult;
@@ -321,7 +321,7 @@ describe('catch block error suppression logic', () => {
   it('streaming + result + exit code → should suppress', () => {
     // Normal successful flow that ends with exit code 0 won't throw,
     // but some edge cases might. Verify suppression.
-    const state: StreamState = { hasReceivedResult: true, hasStreamedText: true, lastAssistantText: 'some response' };
+    const state: StreamState = { hasReceivedResult: true, hasStreamedText: true, lastAssistantText: 'some response', lastMsgAt: 0, lastMsgType: '' };
     const isTransportExit = true;
 
     const shouldSuppress = state.hasReceivedResult && isTransportExit;

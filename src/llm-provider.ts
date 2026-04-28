@@ -417,6 +417,17 @@ export interface StreamState {
    * as assistant text but were followed by a CLI crash.
    */
   lastAssistantText: string;
+  /**
+   * Timestamp (ms) of the most recent SDK message observed. Used by the
+   * idle watchdog to detect a hung CLI subprocess where the SDK stops
+   * emitting events but the query Promise never rejects.
+   */
+  lastMsgAt: number;
+  /**
+   * Type of the most recent SDK message, for diagnostic heartbeat logs
+   * when the stream stalls (e.g. "assistant", "stream_event", "system").
+   */
+  lastMsgType: string;
 }
 
 export class SDKLLMProvider implements LLMProvider {
@@ -439,7 +450,63 @@ export class SDKLLMProvider implements LLMProvider {
           // Ring-buffer for recent stderr output (max 4 KB)
           const MAX_STDERR = 4096;
           let stderrBuf = '';
-          const state: StreamState = { hasReceivedResult: false, hasStreamedText: false, lastAssistantText: '' };
+          const state: StreamState = {
+            hasReceivedResult: false,
+            hasStreamedText: false,
+            lastAssistantText: '',
+            lastMsgAt: Date.now(),
+            lastMsgType: 'none',
+          };
+
+          // ── Idle watchdog ──
+          // Detect a hung CLI subprocess: the SDK stops emitting messages
+          // but the query Promise never resolves (observed: CodeBuddy CLI
+          // hanging 43+ minutes with no output). Two thresholds:
+          //   HEARTBEAT_MS — log a WARN so the next hang is easier to
+          //                  diagnose (we learn which phase stalled).
+          //   IDLE_TIMEOUT_MS — give up: abort the query, emit an error
+          //                     SSE so the user is unblocked.
+          const IDLE_TIMEOUT_MS = Number(process.env.CTI_LLM_IDLE_TIMEOUT_MS) || 5 * 60 * 1000;
+          const HEARTBEAT_MS = 60 * 1000;
+          const TICK_MS = 30 * 1000;
+          let watchdogFired = false;
+          // Abort controller used to cancel the SDK query on idle timeout.
+          // Reuse the caller's controller if provided (so upstream cancel
+          // also works), otherwise create our own.
+          const abortCtl = params.abortController ?? new AbortController();
+          const watchdog = setInterval(() => {
+            if (state.hasReceivedResult || watchdogFired) return;
+            const idleMs = Date.now() - state.lastMsgAt;
+            if (idleMs >= IDLE_TIMEOUT_MS) {
+              watchdogFired = true;
+              clearInterval(watchdog);
+              console.error(
+                `[llm-provider] Idle timeout: ${Math.round(idleMs / 1000)}s without SDK messages ` +
+                `(last type: ${state.lastMsgType}). Aborting query.`,
+              );
+              try {
+                abortCtl.abort();
+              } catch (e) {
+                console.error('[llm-provider] abort() threw:', e);
+              }
+              try {
+                controller.enqueue(
+                  sseEvent(
+                    'error',
+                    `LLM 处理超时：${Math.round(idleMs / 60000)} 分钟无响应（卡在阶段: ${state.lastMsgType}），已中止。请重试。`,
+                  ),
+                );
+                controller.close();
+              } catch {
+                // Stream may already be closed elsewhere; ignore.
+              }
+            } else if (idleMs >= HEARTBEAT_MS) {
+              console.warn(
+                `[llm-provider] Stream idle ${Math.round(idleMs / 1000)}s ` +
+                `(last type: ${state.lastMsgType}, timeout at ${Math.round(IDLE_TIMEOUT_MS / 1000)}s)`,
+              );
+            }
+          }, TICK_MS);
 
           try {
             const cleanEnv = buildSubprocessEnv();
@@ -465,7 +532,7 @@ export class SDKLLMProvider implements LLMProvider {
               cwd: params.workingDirectory,
               model,
               resume: params.sdkSessionId || undefined,
-              abortController: params.abortController,
+              abortController: abortCtl,
               permissionMode: (params.permissionMode as 'default' | 'acceptEdits' | 'plan') || undefined,
               settingSources: ['user', 'project', 'local'],
               includePartialMessages: true,
@@ -520,11 +587,21 @@ export class SDKLLMProvider implements LLMProvider {
             });
 
             for await (const msg of q) {
+              if (watchdogFired) break;
               handleMessage(msg, controller, state);
             }
 
-            controller.close();
+            if (!watchdogFired) {
+              controller.close();
+            }
           } catch (err) {
+            // If the watchdog already fired, it has emitted the error and
+            // closed the stream. The AbortError / subsequent transport
+            // noise thrown here is expected fallout — suppress it.
+            if (watchdogFired) {
+              return;
+            }
+
             const message = err instanceof Error ? err.message : String(err);
             console.error('[llm-provider] SDK query error:', err instanceof Error ? err.stack || err.message : err);
             if (stderrBuf) {
@@ -590,6 +667,8 @@ export class SDKLLMProvider implements LLMProvider {
 
             controller.enqueue(sseEvent('error', userMessage));
             controller.close();
+          } finally {
+            clearInterval(watchdog);
           }
         })();
       },
@@ -603,6 +682,10 @@ export function handleMessage(
   controller: ReadableStreamDefaultController<string>,
   state: StreamState,
 ): void {
+  // Refresh watchdog timestamp on every SDK message so idle detection
+  // measures gaps between messages, not total wall-clock time.
+  state.lastMsgAt = Date.now();
+  state.lastMsgType = msg.type;
   switch (msg.type) {
     case 'stream_event': {
       const event = msg.event;
