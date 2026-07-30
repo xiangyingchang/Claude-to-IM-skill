@@ -7,6 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { execSync } from 'node:child_process';
 
 import { initBridgeContext } from 'claude-to-im/src/lib/bridge/context.js';
 import * as bridgeManager from 'claude-to-im/src/lib/bridge/bridge-manager.js';
@@ -15,7 +16,7 @@ import 'claude-to-im/src/lib/bridge/adapters/index.js';
 import './adapters/weixin-adapter.js';
 
 import type { LLMProvider } from 'claude-to-im/src/lib/bridge/host.js';
-import { loadConfig, configToSettings, CTI_HOME } from './config.js';
+import { loadConfig, saveConfig, configToSettings, CTI_HOME } from './config.js';
 import type { Config } from './config.js';
 import { JsonFileStore } from './store.js';
 import { SDKLLMProvider, resolveClaudeCliPath, preflightCheck } from './llm-provider.js';
@@ -115,6 +116,96 @@ function writeStatus(info: StatusInfo): void {
   fs.renameSync(tmp, STATUS_FILE);
 }
 
+/**
+ * Resolve the Codex app-server port from env or default.
+ */
+function resolveCodexPort(): number {
+  if (process.env.CTI_CODEX_PORT) return parseInt(process.env.CTI_CODEX_PORT, 10) || 10100;
+  // Parse from CTI_CODEX_BASE_URL if present
+  const baseUrl = process.env.CTI_CODEX_BASE_URL || '';
+  const portMatch = baseUrl.match(/:(\d+)/);
+  if (portMatch) return parseInt(portMatch[1], 10);
+  return 10100;
+}
+
+/**
+ * Fetch available models from the Codex app-server API.
+ * Uses Node's built-in fetch — no external curl dependency.
+ */
+async function fetchCodexModels(): Promise<string[]> {
+  try {
+    const port = resolveCodexPort();
+    const resp = await fetch(`http://127.0.0.1:${port}/v1/models`, {
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!resp.ok) return [];
+    const parsed = (await resp.json()) as { data?: Array<{ id: string }> };
+    if (parsed.data && Array.isArray(parsed.data)) {
+      return parsed.data.map((m) => m.id);
+    }
+    return [];
+  } catch (err) {
+    console.warn('[claude-to-im] Failed to fetch Codex models:', err instanceof Error ? err.message : err);
+    return [];
+  }
+}
+
+/**
+ * Fetch available models for Claude runtime.
+ *
+ * Strategy:
+ * 1. If ANTHROPIC_BASE_URL is set (third-party API, e.g. DeepSeek), query
+ *    {base_url}/models to get the actual available model IDs.
+ * 2. Otherwise, parse `echo "/model" | claude -p` for Anthropic model aliases.
+ */
+async function fetchClaudeModels(): Promise<string[]> {
+  const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
+  const apiKey = process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN || '';
+
+  // Third-party API: try the /models endpoint
+  if (baseUrl && apiKey) {
+    try {
+      const modelsUrl = baseUrl.replace(/\/+$/, '') + '/models';
+      const resp = await fetch(modelsUrl, {
+        headers: {
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (resp.ok) {
+        const parsed = (await resp.json()) as { data?: Array<{ id: string }> };
+        if (parsed.data && Array.isArray(parsed.data)) {
+          const ids = parsed.data.map((m) => m.id).filter(Boolean);
+          if (ids.length > 0) return ids;
+        }
+      }
+    } catch (err) {
+      console.warn('[claude-to-im] Third-party /models query failed, falling back to CLI:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  // Fallback: parse CLI /model output (returns Anthropic aliases like sonnet, opus, …)
+  try {
+    const cliPath = resolveClaudeCliPath();
+    if (!cliPath) return [];
+    const output = execSync(`echo "/model" | "${cliPath}" -p`, {
+      encoding: 'utf-8',
+      timeout: 10000,
+      env: { ...process.env },
+    });
+    const match = output.match(/Available:\s*(.+)/i);
+    if (!match) return [];
+    return match[1]
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && s !== 'or a full model ID' && !s.startsWith('or '));
+  } catch (err) {
+    console.warn('[claude-to-im] Failed to fetch Claude models:', err instanceof Error ? err.message : err);
+    return [];
+  }
+}
+
 async function main(): Promise<void> {
   const config = loadConfig();
   setupLogger();
@@ -165,6 +256,32 @@ async function main(): Promise<void> {
       onBridgeStop: () => {
         writeStatus({ running: false });
         console.log('[claude-to-im] Bridge stopped');
+      },
+      onRuntimeChange: async (newRuntime: string) => {
+        const validRuntimes = ['claude', 'codex', 'auto'];
+        if (!validRuntimes.includes(newRuntime)) {
+          console.warn(`[claude-to-im] Invalid runtime: ${newRuntime}`);
+          return null;
+        }
+        try {
+          const updatedConfig = loadConfig();
+          updatedConfig.runtime = newRuntime as Config['runtime'];
+          saveConfig(updatedConfig);
+          // Also update the in-memory store so /runtime (no args) reflects the change
+          store.setSetting('bridge_runtime', newRuntime);
+          console.log(`[claude-to-im] Runtime config updated to: ${newRuntime} (restart required to take effect)`);
+          return newRuntime;
+        } catch (err) {
+          console.error('[claude-to-im] Failed to update runtime config:', err);
+          return null;
+        }
+      },
+      onGetModels: async () => {
+        const currentConfig = loadConfig();
+        if (currentConfig.runtime === 'codex') {
+          return await fetchCodexModels();
+        }
+        return await fetchClaudeModels();
       },
     },
   });

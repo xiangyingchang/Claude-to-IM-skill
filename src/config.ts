@@ -188,6 +188,10 @@ export function configToSettings(config: Config): Map<string, string> {
   const m = new Map<string, string>();
   m.set("remote_bridge_enabled", "true");
 
+  // ── Runtime ──
+  // Exposed so the bridge can read the current runtime (for /runtime command)
+  m.set("bridge_runtime", config.runtime);
+
   // ── Telegram ──
   // Upstream keys: telegram_bot_token, bridge_telegram_enabled,
   //   telegram_bridge_allowed_users, telegram_chat_id

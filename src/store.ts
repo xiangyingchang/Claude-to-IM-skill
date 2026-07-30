@@ -200,6 +200,10 @@ export class JsonFileStore implements BridgeStore {
     return this.settings.get(key) ?? null;
   }
 
+  setSetting(key: string, value: string): void {
+    this.settings.set(key, value);
+  }
+
   // ── Channel Bindings ──
 
   getChannelBinding(channelType: string, chatId: string): ChannelBinding | null {

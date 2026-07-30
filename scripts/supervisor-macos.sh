@@ -68,7 +68,7 @@ generate_plist() {
   if [ ! -f "$wrapper" ]; then
     cat > "$wrapper" <<'WRAPPER'
 #!/bin/bash
-export HOME="/Users/muskxiang"
+export HOME="/Users/haoshifasheng"
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.npm-global/bin"
 export LANG="zh_CN.UTF-8"
 WRAPPER
