@@ -53,6 +53,38 @@ build_env_dict() {
       done < <(env)
       ;;
   esac
+  case "$runtime" in
+    pi|auto)
+      # Forward PI_* vars + common provider API keys so pi can reach its provider.
+      for var in PI_CODING_AGENT_DIR PI_CODING_AGENT_SESSION_DIR PI_PACKAGE_DIR \
+                 DEEPSEEK_API_KEY ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN \
+                 OPENAI_API_KEY GOOGLE_API_KEY GEMINI_API_KEY MISTRAL_API_KEY \
+                 GROQ_API_KEY OPENROUTER_API_KEY XAI_API_KEY; do
+        local val="${!var:-}"
+        [ -z "$val" ] && continue
+        dict+="${indent}<key>${var}</key>\n${indent}<string>${val}</string>\n"
+      done
+      # Forward all ANTHROPIC_* vars (base URL + auth for anthropic-compatible
+      # providers like DeepSeek) — pi needs ANTHROPIC_BASE_URL to reach them.
+      while IFS='=' read -r name val; do
+        case "$name" in
+          ANTHROPIC_*)
+            [ -n "$val" ] || continue
+            dict+="${indent}<key>${name}</key>\n${indent}<string>${val}</string>\n"
+            ;;
+        esac
+      done < <(env)
+      # Also forward any PI_* / *_API_KEY vars present in the environment.
+      while IFS='=' read -r name val; do
+        case "$name" in
+          PI_*|*_API_KEY)
+            [ -n "$val" ] || continue
+            dict+="${indent}<key>${name}</key>\n${indent}<string>${val}</string>\n"
+            ;;
+        esac
+      done < <(env)
+      ;;
+  esac
 
   echo -e "$dict"
 }

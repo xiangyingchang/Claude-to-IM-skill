@@ -212,8 +212,41 @@ if [ "$CTI_RUNTIME" = "claude" ] || [ "$CTI_RUNTIME" = "auto" ]; then
     if [ "$CTI_RUNTIME" = "claude" ]; then
       check "Claude SDK cli.js exists (not found — run 'npm install' in $SKILL_DIR)" 1
     else
-      check "Claude SDK cli.js exists (not found — OK for auto/codex mode)" 0
+      check "Claude SDK cli.js exists (not found — OK for auto/codex/pi mode)" 0
     fi
+  fi
+fi
+
+# --- pi checks (pi mode) ---
+if [ "$CTI_RUNTIME" = "pi" ]; then
+  if [ -n "$CTI_PI_BIN" ]; then
+    if [ -x "$CTI_PI_BIN" ]; then
+      PI_VER=$("$CTI_PI_BIN" --version 2>/dev/null || echo "unknown")
+      check "pi CLI available (CTI_PI_BIN: ${PI_VER})" 0
+    else
+      check "pi CLI available (CTI_PI_BIN set but not executable: $CTI_PI_BIN)" 1
+    fi
+  elif command -v pi &>/dev/null; then
+    PI_VER=$(pi --version 2>/dev/null || echo "unknown")
+    check "pi CLI available (${PI_VER})" 0
+  else
+    check "pi CLI available (not found in PATH — install it or set CTI_PI_BIN)" 1
+  fi
+
+  # Check for provider API keys (pi reads these from env)
+  PI_KEY_FOUND=""
+  for var in DEEPSEEK_API_KEY ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN \
+             OPENAI_API_KEY GOOGLE_API_KEY GEMINI_API_KEY MISTRAL_API_KEY \
+             GROQ_API_KEY OPENROUTER_API_KEY XAI_API_KEY; do
+    if [ -n "${!var:-}" ]; then
+      PI_KEY_FOUND="$var"
+      break
+    fi
+  done
+  if [ -n "$PI_KEY_FOUND" ]; then
+    check "pi provider API key set ($PI_KEY_FOUND)" 0
+  else
+    check "pi provider API key set (none found — set e.g. DEEPSEEK_API_KEY in config.env)" 1
   fi
 fi
 

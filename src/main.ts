@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execSync } from 'node:child_process';
+import { execSync, spawnSync, spawn } from 'node:child_process';
 
 import { initBridgeContext } from 'claude-to-im/src/lib/bridge/context.js';
 import * as bridgeManager from 'claude-to-im/src/lib/bridge/bridge-manager.js';
@@ -19,7 +19,7 @@ import type { LLMProvider } from 'claude-to-im/src/lib/bridge/host.js';
 import { loadConfig, saveConfig, configToSettings, CTI_HOME } from './config.js';
 import type { Config } from './config.js';
 import { JsonFileStore } from './store.js';
-import { SDKLLMProvider, resolveClaudeCliPath, preflightCheck } from './llm-provider.js';
+import { SDKLLMProvider, resolveClaudeCliPath, preflightCheck, buildSubprocessEnv } from './llm-provider.js';
 import { PendingPermissions } from './permission-gateway.js';
 import { setupLogger } from './logger.js';
 
@@ -39,6 +39,11 @@ async function resolveProvider(config: Config, pendingPerms: PendingPermissions)
   if (runtime === 'codex') {
     const { CodexProvider } = await import('./codex-provider.js');
     return new CodexProvider(pendingPerms);
+  }
+
+  if (runtime === 'pi') {
+    const { PiProvider } = await import('./pi-provider.js');
+    return new PiProvider(pendingPerms);
   }
 
   if (runtime === 'auto') {
@@ -151,6 +156,37 @@ async function fetchCodexModels(): Promise<string[]> {
 }
 
 /**
+ * Fetch available models for the pi runtime via `pi --list-models`.
+ * pi prints a TSV table (provider<TAB>model<TAB>...); take the second column.
+ */
+async function fetchPiModels(): Promise<string[]> {
+  try {
+    const bin = process.env.CTI_PI_BIN || 'pi';
+    const args = ['--list-models'];
+    if (process.env.CTI_PI_PROVIDER) args.push('--provider', process.env.CTI_PI_PROVIDER);
+    // Use spawnSync (arg array) instead of execSync (shell string) to avoid
+    // quoting issues if the binary path or provider name contains spaces.
+    const result = spawnSync(bin, args, {
+      encoding: 'utf-8',
+      timeout: 10_000,
+      env: buildSubprocessEnv(),
+    });
+    if (result.status !== 0) return [];
+    const models: string[] = [];
+    for (const line of (result.stdout || '').split('\n')) {
+      const cols = line.split('\t').map(s => s.trim()).filter(Boolean);
+      if (cols.length >= 2 && cols[1] && cols[0].toLowerCase() !== 'provider') {
+        models.push(cols[1]);
+      }
+    }
+    return [...new Set(models)];
+  } catch (err) {
+    console.warn('[claude-to-im] Failed to fetch pi models:', err instanceof Error ? err.message : err);
+    return [];
+  }
+}
+
+/**
  * Fetch available models for Claude runtime.
  *
  * Strategy:
@@ -258,7 +294,7 @@ async function main(): Promise<void> {
         console.log('[claude-to-im] Bridge stopped');
       },
       onRuntimeChange: async (newRuntime: string) => {
-        const validRuntimes = ['claude', 'codex', 'auto'];
+        const validRuntimes = ['claude', 'codex', 'pi', 'auto'];
         if (!validRuntimes.includes(newRuntime)) {
           console.warn(`[claude-to-im] Invalid runtime: ${newRuntime}`);
           return null;
@@ -276,10 +312,35 @@ async function main(): Promise<void> {
           return null;
         }
       },
+      onRestartBridge: async () => {
+        console.log('[claude-to-im] Restarting bridge to apply runtime change...');
+        if (process.platform === 'darwin') {
+          // launchctl kickstart restarts immediately, bypassing the plist's
+          // ThrottleInterval (30s) KeepAlive delay. The detached child survives
+          // the daemon being killed and completes the kickstart.
+          const label = 'com.claude-to-im.bridge';
+          try {
+            const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+            const child = spawn('launchctl', ['kickstart', '-k', `gui/${uid}/${label}`], {
+              detached: true,
+              stdio: 'ignore',
+            });
+            child.unref();
+            return;
+          } catch (err) {
+            console.warn('[claude-to-im] launchctl kickstart failed, falling back to exit:', err);
+          }
+        }
+        // Non-macOS / kickstart failed: exit and let the supervisor respawn us.
+        setTimeout(() => process.exit(0), 500);
+      },
       onGetModels: async () => {
         const currentConfig = loadConfig();
         if (currentConfig.runtime === 'codex') {
           return await fetchCodexModels();
+        }
+        if (currentConfig.runtime === 'pi') {
+          return await fetchPiModels();
         }
         return await fetchClaudeModels();
       },

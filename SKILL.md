@@ -115,9 +115,10 @@ For each enabled channel, collect one credential at a time. Tell the user where 
 **Step 3 — General settings**
 
 Ask for runtime, default working directory, model, and mode:
-- **Runtime**: `claude` (default), `codex`, `auto`
+- **Runtime**: `claude` (default), `codex`, `pi`, `auto`
   - `claude` — uses Claude Code CLI + Claude Agent SDK (requires `claude` CLI installed)
   - `codex` — uses OpenAI Codex SDK (requires `codex` CLI; auth via `codex auth login` or `OPENAI_API_KEY`)
+  - `pi` — uses the `pi` CLI (`pi --print --mode json`; requires `pi` CLI + a provider API key in env). **Tools are auto-approved** (no permission buttons); image attachments unsupported in v1
   - `auto` — tries Claude first, falls back to Codex if Claude CLI not found
 - **Working Directory**: default `$CWD`
 - **Model** (optional): Leave blank to inherit the runtime's own default model. If the user wants to override, ask them to enter a model name. Do NOT hardcode or suggest specific model names — the available models change over time.

@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 export interface Config {
-  runtime: 'claude' | 'codex' | 'auto';
+  runtime: 'claude' | 'codex' | 'pi' | 'auto';
   enabledChannels: string[];
   defaultWorkDir: string;
   defaultModel?: string;
@@ -32,6 +32,12 @@ export interface Config {
   weixinBaseUrl?: string;
   weixinCdnBaseUrl?: string;
   weixinMediaEnabled?: boolean;
+  // Pi
+  piBin?: string;
+  piProvider?: string;
+  piModel?: string;
+  piThinking?: string;
+  piSessionDir?: string;
   // Auto-approve all tool permission requests without user confirmation
   autoApprove?: boolean;
 }
@@ -78,7 +84,7 @@ export function loadConfig(): Config {
   }
 
   const rawRuntime = env.get("CTI_RUNTIME") || "claude";
-  const runtime = (["claude", "codex", "auto"].includes(rawRuntime) ? rawRuntime : "claude") as Config["runtime"];
+  const runtime = (["claude", "codex", "pi", "auto"].includes(rawRuntime) ? rawRuntime : "claude") as Config["runtime"];
 
   return {
     runtime,
@@ -113,17 +119,57 @@ export function loadConfig(): Config {
     weixinMediaEnabled: env.has("CTI_WEIXIN_MEDIA_ENABLED")
       ? env.get("CTI_WEIXIN_MEDIA_ENABLED") === "true"
       : undefined,
+    piBin: env.get("CTI_PI_BIN") || undefined,
+    piProvider: env.get("CTI_PI_PROVIDER") || undefined,
+    piModel: env.get("CTI_PI_MODEL") || undefined,
+    piThinking: env.get("CTI_PI_THINKING") || undefined,
+    piSessionDir: env.get("CTI_PI_SESSION_DIR") || undefined,
     autoApprove: env.get("CTI_AUTO_APPROVE") === "true",
   };
 }
 
 function formatEnvLine(key: string, value: string | undefined): string {
   if (value === undefined || value === "") return "";
-  return `${key}=${value}\n`;
+  // Quote values containing spaces so `source config.env` (used by the
+  // launchd wrapper) doesn't break on e.g. CTI_DEFAULT_WORKDIR with spaces.
+  const v = /[\s]/.test(value) ? `"${value}"` : value;
+  return `${key}=${v}\n`;
 }
 
+/** Keys that saveConfig writes — existing lines with these keys are replaced. */
+const SAVED_KEYS = new Set([
+  "CTI_RUNTIME", "CTI_ENABLED_CHANNELS", "CTI_DEFAULT_WORKDIR", "CTI_DEFAULT_MODEL",
+  "CTI_DEFAULT_MODE", "CTI_TG_BOT_TOKEN", "CTI_TG_CHAT_ID", "CTI_TG_ALLOWED_USERS",
+  "CTI_FEISHU_APP_ID", "CTI_FEISHU_APP_SECRET", "CTI_FEISHU_DOMAIN", "CTI_FEISHU_ALLOWED_USERS",
+  "CTI_DISCORD_BOT_TOKEN", "CTI_DISCORD_ALLOWED_USERS", "CTI_DISCORD_ALLOWED_CHANNELS",
+  "CTI_DISCORD_ALLOWED_GUILDS", "CTI_QQ_APP_ID", "CTI_QQ_APP_SECRET", "CTI_QQ_ALLOWED_USERS",
+  "CTI_QQ_IMAGE_ENABLED", "CTI_QQ_MAX_IMAGE_SIZE", "CTI_WEIXIN_BASE_URL",
+  "CTI_WEIXIN_CDN_BASE_URL", "CTI_WEIXIN_MEDIA_ENABLED", "CTI_PI_BIN", "CTI_PI_PROVIDER",
+  "CTI_PI_MODEL", "CTI_PI_THINKING", "CTI_PI_SESSION_DIR",
+]);
+
 export function saveConfig(config: Config): void {
-  let out = "";
+  // Preserve comments and any key not managed here (e.g. ANTHROPIC_* provider
+  // auth for the pi runtime) from the existing file — otherwise /runtime
+  // would wipe them and the launchd wrapper's `source config.env` would break
+  // on an unquoted space-containing CTI_DEFAULT_WORKDIR.
+  let preserved = "";
+  try {
+    const existing = fs.readFileSync(CONFIG_PATH, "utf-8");
+    for (const line of existing.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (trimmed.startsWith("#")) { preserved += line + "\n"; continue; }
+      const eq = trimmed.indexOf("=");
+      if (eq === -1) continue;
+      const key = trimmed.slice(0, eq).trim();
+      if (!SAVED_KEYS.has(key)) preserved += line + "\n";
+    }
+  } catch {
+    // No existing file yet — start fresh.
+  }
+
+  let out = preserved;
   out += formatEnvLine("CTI_RUNTIME", config.runtime);
   out += formatEnvLine(
     "CTI_ENABLED_CHANNELS",
@@ -172,6 +218,11 @@ export function saveConfig(config: Config): void {
   out += formatEnvLine("CTI_WEIXIN_CDN_BASE_URL", config.weixinCdnBaseUrl);
   if (config.weixinMediaEnabled !== undefined)
     out += formatEnvLine("CTI_WEIXIN_MEDIA_ENABLED", String(config.weixinMediaEnabled));
+  out += formatEnvLine("CTI_PI_BIN", config.piBin);
+  out += formatEnvLine("CTI_PI_PROVIDER", config.piProvider);
+  out += formatEnvLine("CTI_PI_MODEL", config.piModel);
+  out += formatEnvLine("CTI_PI_THINKING", config.piThinking);
+  out += formatEnvLine("CTI_PI_SESSION_DIR", config.piSessionDir);
 
   fs.mkdirSync(CTI_HOME, { recursive: true });
   const tmpPath = CONFIG_PATH + ".tmp";
@@ -274,6 +325,15 @@ export function configToSettings(config: Config): Map<string, string> {
     m.set("bridge_weixin_base_url", config.weixinBaseUrl);
   if (config.weixinCdnBaseUrl)
     m.set("bridge_weixin_cdn_base_url", config.weixinCdnBaseUrl);
+
+  // ── Pi ──
+  // Upstream keys: bridge_pi_bin, bridge_pi_provider, bridge_pi_model,
+  //   bridge_pi_thinking, bridge_pi_session_dir
+  if (config.piBin) m.set("bridge_pi_bin", config.piBin);
+  if (config.piProvider) m.set("bridge_pi_provider", config.piProvider);
+  if (config.piModel) m.set("bridge_pi_model", config.piModel);
+  if (config.piThinking) m.set("bridge_pi_thinking", config.piThinking);
+  if (config.piSessionDir) m.set("bridge_pi_session_dir", config.piSessionDir);
 
   // ── Defaults ──
   // Upstream keys: bridge_default_work_dir, bridge_default_model, default_model

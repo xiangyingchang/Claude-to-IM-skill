@@ -127,6 +127,17 @@ export function buildSubprocessEnv(): Record<string, string> {
         if (v !== undefined && (k.startsWith('OPENAI_') || k.startsWith('CODEX_'))) out[k] = v;
       }
     }
+
+    // In pi mode, pass through PI_*, ANTHROPIC_* (base URL + auth token for
+    // anthropic-compatible providers like DeepSeek), and any provider API key
+    // (*_API_KEY) so pi can reach its configured provider.
+    if (runtime === 'pi' || runtime === 'auto') {
+      for (const [k, v] of Object.entries(process.env)) {
+        if (v === undefined) continue;
+        if (k.startsWith('PI_') || k.startsWith('ANTHROPIC_')
+            || k.endsWith('_API_KEY') || k === 'GOOGLE_API_KEY') out[k] = v;
+      }
+    }
   }
 
   return out;

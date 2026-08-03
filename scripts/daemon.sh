@@ -63,6 +63,10 @@ clean_env() {
       auto)
         # Keep both ANTHROPIC_* and OPENAI_* for auto mode
         ;;
+      pi)
+        # pi reads many provider API keys (DEEPSEEK_*/ANTHROPIC_*/OPENAI_*/...).
+        # Keep them all — CLAUDECODE is already unset globally above.
+        ;;
     esac
   fi
 }

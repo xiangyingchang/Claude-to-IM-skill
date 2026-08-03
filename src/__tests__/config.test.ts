@@ -140,6 +140,31 @@ describe('configToSettings', () => {
     assert.equal(m.get('bridge_weixin_media_enabled'), 'true');
   });
 
+  it('maps pi settings', () => {
+    const m = configToSettings({
+      ...base,
+      runtime: 'pi',
+      piBin: '/usr/local/bin/pi',
+      piProvider: 'deepseek',
+      piModel: 'deepseek-v4-flash',
+      piThinking: 'low',
+      piSessionDir: '/tmp/pi-sessions',
+    });
+    assert.equal(m.get('bridge_runtime'), 'pi');
+    assert.equal(m.get('bridge_pi_bin'), '/usr/local/bin/pi');
+    assert.equal(m.get('bridge_pi_provider'), 'deepseek');
+    assert.equal(m.get('bridge_pi_model'), 'deepseek-v4-flash');
+    assert.equal(m.get('bridge_pi_thinking'), 'low');
+    assert.equal(m.get('bridge_pi_session_dir'), '/tmp/pi-sessions');
+  });
+
+  it('omits pi settings when not set', () => {
+    const m = configToSettings(base);
+    assert.equal(m.has('bridge_pi_bin'), false);
+    assert.equal(m.has('bridge_pi_provider'), false);
+    assert.equal(m.has('bridge_pi_model'), false);
+  });
+
   it('omits qq image settings when not set', () => {
     const m = configToSettings({
       ...base,
