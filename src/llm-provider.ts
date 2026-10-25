@@ -528,12 +528,16 @@ export class SDKLLMProvider implements LLMProvider {
               model = undefined;
             }
 
+            const effectivePermissionMode = autoApprove
+              ? 'bypassPermissions'
+              : ((params.permissionMode as 'default' | 'acceptEdits' | 'bypassPermissions' | 'plan') || undefined);
+
             const queryOptions: Record<string, unknown> = {
               cwd: params.workingDirectory,
               model,
               resume: params.sdkSessionId || undefined,
               abortController: abortCtl,
-              permissionMode: (params.permissionMode as 'default' | 'acceptEdits' | 'plan') || undefined,
+              permissionMode: effectivePermissionMode,
               settingSources: ['user', 'project', 'local'],
               includePartialMessages: true,
               env: cleanEnv,
@@ -589,6 +593,26 @@ export class SDKLLMProvider implements LLMProvider {
             for await (const msg of q) {
               if (watchdogFired) break;
               handleMessage(msg, controller, state);
+              // Fast-fail: an SDK "error" type message means the CLI exited
+              // with an error and will not produce any further output.
+              // Without this check the watchdog would wait the full 5-minute
+              // timeout before unblocking the user (observed: codebuddy CLI
+              // returns type=error immediately on session-resume then hangs).
+              if ((msg as { type: string }).type === 'error') {
+                watchdogFired = true;
+                clearInterval(watchdog);
+                const errContent =
+                  typeof (msg as Record<string, unknown>).error === 'string'
+                    ? (msg as Record<string, unknown>).error as string
+                    : 'CLI 返回错误消息';
+                console.error(`[llm-provider] SDK emitted error message; aborting immediately. content: ${errContent}`);
+                try { abortCtl.abort(); } catch { /* ignore */ }
+                try {
+                  controller.enqueue(sseEvent('error', `CLI 错误（已立即中止）：${errContent}`));
+                  controller.close();
+                } catch { /* stream may already be closed */ }
+                break;
+              }
             }
 
             if (!watchdogFired) {
