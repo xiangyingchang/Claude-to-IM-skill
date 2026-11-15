@@ -63,12 +63,12 @@ generate_plist() {
 
   # Create wrapper script ONLY if it doesn't already exist.
   # The wrapper handles env -i + config.env sourcing; overwriting it
-  # would destroy the user's customisations (CodeBuddy gateway, etc.).
+  # would destroy the user's customisations (custom gateway, etc.).
   local wrapper="${CTI_HOME}/start-bridge.sh"
   if [ ! -f "$wrapper" ]; then
-    cat > "$wrapper" <<'WRAPPER'
-#!/bin/bash
-export HOME="/Users/muskxiang"
+    echo '#!/bin/bash' > "$wrapper"
+    echo "export HOME=\"${HOME}\"" >> "$wrapper"
+    cat >> "$wrapper" <<'WRAPPER'
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.npm-global/bin"
 export LANG="zh_CN.UTF-8"
 WRAPPER

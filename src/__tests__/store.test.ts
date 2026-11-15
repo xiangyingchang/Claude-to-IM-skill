@@ -72,6 +72,73 @@ describe('JsonFileStore', () => {
     assert.equal(b2.codepilotSessionId, 'sess-2');
   });
 
+  it('upsertChannelBinding clears sdkSessionId when rebinding to a new session', () => {
+    const store = new JsonFileStore(makeSettings());
+    store.upsertChannelBinding({
+      channelType: 'telegram',
+      chatId: '123',
+      codepilotSessionId: 'sess-1',
+      sdkSessionId: 'sdk-old',
+      workingDirectory: '/tmp',
+      model: 'model-1',
+    });
+
+    // /new rebinds the chat and passes an empty sdkSessionId. Inheriting the
+    // old one would resume a transcript belonging to another conversation.
+    const b2 = store.upsertChannelBinding({
+      channelType: 'telegram',
+      chatId: '123',
+      codepilotSessionId: 'sess-2',
+      sdkSessionId: '',
+      workingDirectory: '/tmp',
+      model: 'model-1',
+    });
+    assert.equal(b2.codepilotSessionId, 'sess-2');
+    assert.equal(b2.sdkSessionId, '');
+  });
+
+  it('upsertChannelBinding drops a stale sdkSessionId even when none is passed', () => {
+    const store = new JsonFileStore(makeSettings());
+    store.upsertChannelBinding({
+      channelType: 'telegram',
+      chatId: '123',
+      codepilotSessionId: 'sess-1',
+      sdkSessionId: 'sdk-old',
+      workingDirectory: '/tmp',
+      model: 'model-1',
+    });
+
+    const b2 = store.upsertChannelBinding({
+      channelType: 'telegram',
+      chatId: '123',
+      codepilotSessionId: 'sess-2',
+      workingDirectory: '/tmp',
+      model: 'model-1',
+    });
+    assert.equal(b2.sdkSessionId, '');
+  });
+
+  it('upsertChannelBinding keeps sdkSessionId when the session is unchanged', () => {
+    const store = new JsonFileStore(makeSettings());
+    store.upsertChannelBinding({
+      channelType: 'telegram',
+      chatId: '123',
+      codepilotSessionId: 'sess-1',
+      sdkSessionId: 'sdk-1',
+      workingDirectory: '/tmp',
+      model: 'model-1',
+    });
+
+    const b2 = store.upsertChannelBinding({
+      channelType: 'telegram',
+      chatId: '123',
+      codepilotSessionId: 'sess-1',
+      workingDirectory: '/tmp/other',
+      model: 'model-2',
+    });
+    assert.equal(b2.sdkSessionId, 'sdk-1');
+  });
+
   it('upsertChannelBinding uses default mode from settings', () => {
     const settings = makeSettings();
     settings.set('bridge_default_mode', 'plan');

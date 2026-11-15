@@ -17,6 +17,11 @@ import { getConfig, getUpdates, sendTextMessage, sendTyping } from './weixin/wei
 import { decodeWeixinChatId, encodeWeixinChatId } from './weixin/weixin-ids.js';
 import { downloadMediaFromItem } from './weixin/weixin-media.js';
 import { clearAllPauses, isPaused, setPaused } from './weixin/weixin-session-guard.js';
+import {
+  htmlToWechatText,
+  markdownToWechatText,
+  toWechatLineBreaks,
+} from './weixin/weixin-markdown.js';
 import type {
   GetUpdatesResponse,
   WeixinCredentials,
@@ -150,8 +155,20 @@ export class WeixinAdapter extends BaseChannelAdapter {
     return null;
   }
 
-  isAuthorized(_userId: string, _chatId: string): boolean {
-    return true;
+  isAuthorized(userId: string, chatId: string): boolean {
+    const allowlist = getBridgeContext().store.getSetting('bridge_weixin_allowed_users') || '';
+    const allowed = allowlist
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    // Deny by default. Unlike a Telegram bot (which is only reachable if you
+    // know its username), a linked personal WeChat account can be messaged by
+    // anyone in that account's contacts. An unconfigured allowlist must
+    // therefore mean "nobody", not "everybody".
+    if (allowed.length === 0) return false;
+
+    return allowed.includes(userId) || allowed.includes(chatId);
   }
 
   acknowledgeUpdate(updateId: number): void {
@@ -283,6 +300,30 @@ export class WeixinAdapter extends BaseChannelAdapter {
       upsertWeixinContextToken(accountId, message.from_user_id, message.context_token);
     }
 
+    const chatId = encodeWeixinChatId(accountId, message.from_user_id);
+
+    // Authorization gate — must run before any media download or LLM call.
+    // A blocked message is silently dropped from the user's perspective, but
+    // it still advances the poll cursor (see cursor commit below), so we don't
+    // re-deliver it on every poll.
+    if (!this.isAuthorized(message.from_user_id, chatId)) {
+      // Log the full sender id on purpose: it is an opaque id, not a secret,
+      // and it is the only way to discover the value to put in
+      // CTI_WEIXIN_ALLOWED_USERS during first-time setup.
+      console.warn(
+        `[weixin-adapter] Blocked unauthorized sender "${message.from_user_id}" ` +
+        `(add it to CTI_WEIXIN_ALLOWED_USERS to allow)`,
+      );
+      getBridgeContext().store.insertAuditLog({
+        channelType: 'weixin',
+        chatId,
+        direction: 'inbound',
+        messageId: message.message_id || `weixin_${accountId}_${message.seq || Date.now()}`,
+        summary: `[blocked: sender ${message.from_user_id} not in allowlist]`,
+      });
+      return;
+    }
+
     let text = '';
     const attachments: FileAttachment[] = [];
     let failedCount = 0;
@@ -339,7 +380,6 @@ export class WeixinAdapter extends BaseChannelAdapter {
       text = text.trim() ? `${text}\n${failureNote}` : (attachments.length > 0 ? failureNote : text);
     }
 
-    const chatId = encodeWeixinChatId(accountId, message.from_user_id);
     const inbound: InboundMessage = {
       messageId: message.message_id || `weixin_${accountId}_${message.seq || Date.now()}`,
       address: {
@@ -457,21 +497,18 @@ export class WeixinAdapter extends BaseChannelAdapter {
   }
 }
 
-function stripFormatting(text: string, parseMode?: 'HTML' | 'Markdown' | 'plain'): string {
+/**
+ * WeChat's ilink text message has no markup renderer — it prints every
+ * character literally. Model replies arrive as Markdown (parseMode 'plain'
+ * for generic channels) and command replies as HTML, so both have to be
+ * flattened here; anything left as syntax shows up on the phone as noise
+ * (tables as rows of `| a | b |`).
+ */
+export function stripFormatting(text: string, parseMode?: 'HTML' | 'Markdown' | 'plain'): string {
   if (parseMode === 'HTML') {
-    return text.replace(/<[^>]+>/g, '');
+    return toWechatLineBreaks(htmlToWechatText(text));
   }
-  if (parseMode === 'Markdown') {
-    return text
-      .replace(/\*\*(.*?)\*\*/g, '$1')
-      .replace(/__(.*?)__/g, '$1')
-      .replace(/\*(.*?)\*/g, '$1')
-      .replace(/_(.*?)_/g, '$1')
-      .replace(/`{3}[\s\S]*?`{3}/g, (match) => match.replace(/`{3}\w*\n?/g, '').replace(/`{3}/g, ''))
-      .replace(/`([^`]+)`/g, '$1')
-      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
-  }
-  return text;
+  return toWechatLineBreaks(markdownToWechatText(text));
 }
 
 registerAdapterFactory('weixin', () => new WeixinAdapter());

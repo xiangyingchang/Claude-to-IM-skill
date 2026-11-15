@@ -10,9 +10,12 @@ import { execSync } from 'node:child_process';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { SDKMessage, PermissionResult } from '@anthropic-ai/claude-agent-sdk';
 import type { LLMProvider, StreamChatParams, FileAttachment } from 'claude-to-im/src/lib/bridge/host.js';
+import { getBridgeContext } from 'claude-to-im/src/lib/bridge/context.js';
 import type { PendingPermissions } from './permission-gateway.js';
 
 import { sseEvent } from './sse-utils.js';
+import { guardBridgeControl, requestDeferredRestart } from './restart-guard.js';
+import { assertBackgroundSkillPathsSafe } from './skill-path-preflight.js';
 
 // ── Environment isolation ──
 
@@ -29,6 +32,26 @@ const ENV_WHITELIST = new Set([
 
 /** Prefixes that are always stripped (even in inherit mode). */
 const ENV_ALWAYS_STRIP = ['CLAUDECODE'];
+
+// ── 'none' deadlock self-heal (2026-11-08) ──
+// Zero SDK messages can indicate startup blocked on filesystem access.
+// The 2026-11-08 incident was a skill symlink into Documents: launchd
+// blocked there while terminal-launched calls succeeded. A restart alone
+// cannot repair that cause; assertBackgroundSkillPathsSafe prevents it.
+// Keep restart only as a fallback for other, unclassified startup stalls.
+// Guard with a cooldown so a pathological loop cannot thrash the service.
+let lastSelfRestartAt = 0;
+const SELF_RESTART_COOLDOWN_MS = 5 * 60 * 1000;
+function scheduleSelfRestart(reason: string): void {
+  const now = Date.now();
+  if (now - lastSelfRestartAt < SELF_RESTART_COOLDOWN_MS) {
+    console.error('[llm-provider] none-deadlock detected but self-restart is in cooldown; skipping');
+    return;
+  }
+  lastSelfRestartAt = now;
+  console.error(`[llm-provider] Deferred self-restart requested: ${reason}`);
+  requestDeferredRestart('startup-stall');
+}
 
 // ── Auth/credential-error detection ──
 
@@ -433,16 +456,44 @@ export interface StreamState {
 export class SDKLLMProvider implements LLMProvider {
   private cliPath: string | undefined;
   private autoApprove: boolean;
+  private autoApproveChats: Set<string>;
 
-  constructor(private pendingPerms: PendingPermissions, cliPath?: string, autoApprove = false) {
+  constructor(
+    private pendingPerms: PendingPermissions,
+    cliPath?: string,
+    autoApprove = false,
+    autoApproveChats: string[] = [],
+  ) {
     this.cliPath = cliPath;
     this.autoApprove = autoApprove;
+    this.autoApproveChats = new Set(autoApproveChats.map((c) => c.trim()).filter(Boolean));
+  }
+
+  /**
+   * Decide whether this particular chat may auto-approve tool calls.
+   *
+   * CTI_AUTO_APPROVE=true with an empty CTI_AUTO_APPROVE_CHATS keeps the
+   * legacy "approve everything" behaviour. As soon as the allowlist is
+   * non-empty, every other chat falls back to the normal permission flow,
+   * and an unresolvable chat id fails closed.
+   */
+  private resolveAutoApprove(params: StreamChatParams): boolean {
+    if (!this.autoApprove) return false;
+    if (this.autoApproveChats.size === 0) return true;
+    try {
+      const binding = getBridgeContext()
+        .store.listChannelBindings()
+        .find((b) => b.codepilotSessionId === params.sessionId);
+      return !!binding && this.autoApproveChats.has(binding.chatId);
+    } catch {
+      return false;
+    }
   }
 
   streamChat(params: StreamChatParams): ReadableStream<string> {
     const pendingPerms = this.pendingPerms;
     const cliPath = this.cliPath;
-    const autoApprove = this.autoApprove;
+    const autoApprove = this.resolveAutoApprove(params);
 
     return new ReadableStream({
       start(controller) {
@@ -460,16 +511,21 @@ export class SDKLLMProvider implements LLMProvider {
 
           // ── Idle watchdog ──
           // Detect a hung CLI subprocess: the SDK stops emitting messages
-          // but the query Promise never resolves (observed: CodeBuddy CLI
+          // but the query Promise never resolves (observed: a third-party CLI
           // hanging 43+ minutes with no output). Two thresholds:
           //   HEARTBEAT_MS — log a WARN so the next hang is easier to
           //                  diagnose (we learn which phase stalled).
           //   IDLE_TIMEOUT_MS — give up: abort the query, emit an error
           //                     SSE so the user is unblocked.
           const IDLE_TIMEOUT_MS = Number(process.env.CTI_LLM_IDLE_TIMEOUT_MS) || 5 * 60 * 1000;
+          // Bound startup wait separately from slow model generation. Zero
+          // messages do not prove the child failed to spawn or that restarting
+          // will fix it; protected skill paths are checked before query().
+          const FIRST_MSG_TIMEOUT_MS = Number(process.env.CTI_LLM_FIRST_MSG_TIMEOUT_MS) || 90 * 1000;
           const HEARTBEAT_MS = 60 * 1000;
           const TICK_MS = 30 * 1000;
           let watchdogFired = false;
+          let noneDeadlock = false;
           // Abort controller used to cancel the SDK query on idle timeout.
           // Reuse the caller's controller if provided (so upstream cancel
           // also works), otherwise create our own.
@@ -477,28 +533,51 @@ export class SDKLLMProvider implements LLMProvider {
           const watchdog = setInterval(() => {
             if (state.hasReceivedResult || watchdogFired) return;
             const idleMs = Date.now() - state.lastMsgAt;
-            if (idleMs >= IDLE_TIMEOUT_MS) {
+            // 'none' == not a single SDK message ever arrived. Use the short
+            // first-message timeout; otherwise use the normal idle timeout.
+            const neverGotMessage = state.lastMsgType === 'none';
+            const idleLimit = neverGotMessage ? FIRST_MSG_TIMEOUT_MS : IDLE_TIMEOUT_MS;
+            if (idleMs >= idleLimit) {
               watchdogFired = true;
+              noneDeadlock = neverGotMessage;
               clearInterval(watchdog);
               console.error(
-                `[llm-provider] Idle timeout: ${Math.round(idleMs / 1000)}s without SDK messages ` +
+                `[llm-provider] ${neverGotMessage ? 'First-message timeout (no SDK messages at all)' : 'Idle timeout'}: ` +
+                `${Math.round(idleMs / 1000)}s without SDK messages ` +
                 `(last type: ${state.lastMsgType}). Aborting query.`,
               );
+              // Always surface the CLI's stderr ring-buffer. Previously this
+              // was only printed in the catch() branch, which is skipped when
+              // the watchdog fires — so every 'none' hang lost its only clue.
+              if (stderrBuf.trim()) {
+                console.error(`[llm-provider] stderr from CLI (${stderrBuf.length} chars):\n${stderrBuf.trim()}`);
+              } else {
+                console.error('[llm-provider] stderr from CLI: (empty — CLI produced no output at all)');
+              }
               try {
                 abortCtl.abort();
               } catch (e) {
                 console.error('[llm-provider] abort() threw:', e);
               }
               try {
+                const hint = neverGotMessage
+                  ? '（连接未能启动，服务正在自动恢复，请稍后重发）'
+                  : '请重试。';
                 controller.enqueue(
                   sseEvent(
                     'error',
-                    `LLM 处理超时：${Math.round(idleMs / 60000)} 分钟无响应（卡在阶段: ${state.lastMsgType}），已中止。请重试。`,
+                    `LLM 处理超时：${Math.round(idleMs / 60000)} 分钟无响应（卡在阶段: ${state.lastMsgType}），已中止。${hint}`,
                   ),
                 );
                 controller.close();
               } catch {
                 // Stream may already be closed elsewhere; ignore.
+              }
+              // Best-effort recovery for an unclassified startup stall.
+              // Filesystem permission failures need the path preflight fix,
+              // not repeated process restarts.
+              if (noneDeadlock) {
+                scheduleSelfRestart(`query() produced no SDK messages for ${Math.round(idleMs / 1000)}s`);
               }
             } else if (idleMs >= HEARTBEAT_MS) {
               console.warn(
@@ -509,6 +588,10 @@ export class SDKLLMProvider implements LLMProvider {
           }, TICK_MS);
 
           try {
+            // Do not open protected skill targets from launchd: macOS can
+            // block the CLI's startup before its first SDK message.
+            assertBackgroundSkillPathsSafe();
+            console.log(`[llm-provider] Query starting: cwd=${params.workingDirectory || '(default)'}, resume=${!!params.sdkSessionId}, aborted=${abortCtl.signal.aborted}`);
             const cleanEnv = buildSubprocessEnv();
 
             // Cross-runtime migration safety: drop non-Claude model names
@@ -547,6 +630,7 @@ export class SDKLLMProvider implements LLMProvider {
                   stderrBuf = stderrBuf.slice(-MAX_STDERR);
                 }
               },
+              hooks: { PreToolUse: [{ hooks: [guardBridgeControl] }] },
               canUseTool: async (
                   toolName: string,
                   input: Record<string, unknown>,
@@ -596,7 +680,7 @@ export class SDKLLMProvider implements LLMProvider {
               // Fast-fail: an SDK "error" type message means the CLI exited
               // with an error and will not produce any further output.
               // Without this check the watchdog would wait the full 5-minute
-              // timeout before unblocking the user (observed: codebuddy CLI
+              // timeout before unblocking the user (observed: a third-party CLI
               // returns type=error immediately on session-resume then hangs).
               if ((msg as { type: string }).type === 'error') {
                 watchdogFired = true;

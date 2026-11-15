@@ -15,12 +15,13 @@ import 'claude-to-im/src/lib/bridge/adapters/index.js';
 import './adapters/weixin-adapter.js';
 
 import type { LLMProvider } from 'claude-to-im/src/lib/bridge/host.js';
-import { loadConfig, configToSettings, CTI_HOME } from './config.js';
+import { loadConfig, configToSettings, buildModelChoiceSettings, CTI_HOME } from './config.js';
 import type { Config } from './config.js';
 import { JsonFileStore } from './store.js';
 import { SDKLLMProvider, resolveClaudeCliPath, preflightCheck } from './llm-provider.js';
 import { PendingPermissions } from './permission-gateway.js';
 import { setupLogger } from './logger.js';
+import { RESTART_REQUEST_FILE } from './restart-guard.js';
 
 const RUNTIME_DIR = path.join(CTI_HOME, 'runtime');
 const STATUS_FILE = path.join(RUNTIME_DIR, 'status.json');
@@ -47,7 +48,7 @@ async function resolveProvider(config: Config, pendingPerms: PendingPermissions)
       const check = preflightCheck(cliPath);
       if (check.ok) {
         console.log(`[claude-to-im] Auto: using Claude CLI at ${cliPath} (${check.version})`);
-        return new SDKLLMProvider(pendingPerms, cliPath, config.autoApprove);
+        return new SDKLLMProvider(pendingPerms, cliPath, config.autoApprove, config.autoApproveChats);
       }
       // Preflight failed — fall through to Codex instead of silently using a broken CLI
       console.warn(
@@ -117,12 +118,31 @@ function writeStatus(info: StatusInfo): void {
 
 async function main(): Promise<void> {
   const config = loadConfig();
+  process.env.CTI_HOME = CTI_HOME;
   setupLogger();
+
+  if (config.autoApprove) {
+    if (config.autoApproveChats && config.autoApproveChats.length > 0) {
+      console.log(
+        `[claude-to-im] AUTO_APPROVE scoped to ${config.autoApproveChats.length} chat(s); ` +
+        'all other chats require explicit approval',
+      );
+    } else {
+      console.warn(
+        '[claude-to-im] AUTO_APPROVE is enabled for ALL chats — every tool call from any ' +
+        'authorized user runs without confirmation. Set CTI_AUTO_APPROVE_CHATS to scope it.',
+      );
+    }
+  }
 
   const runId = crypto.randomUUID();
   console.log(`[claude-to-im] Starting bridge (run_id: ${runId})`);
 
   const settings = configToSettings(config);
+  // /model's selectable rows: settings.json picker rows, or the gateway's
+  // model list when CTI_MODEL_SOURCE=gateway. Resolved before the store is built so the
+  // lists are in place as soon as the first message arrives.
+  for (const [k, v] of await buildModelChoiceSettings()) settings.set(k, v);
   const store = new JsonFileStore(settings);
 
   // ── Invalidate stale SDK sessions on startup ──
@@ -170,6 +190,19 @@ async function main(): Promise<void> {
   });
 
   await bridgeManager.start();
+
+  // A restart request is consumed only after queued tasks and final deliveries finish.
+  let idleSince = 0;
+  const restartTimer = setInterval(() => {
+    if (!fs.existsSync(RESTART_REQUEST_FILE)) { idleSince = 0; return; }
+    if (bridgeManager.hasOutstandingWork()) { idleSince = 0; return; }
+    if (!idleSince) { idleSince = Date.now(); return; }
+    if (Date.now() - idleSince < 10_000) return;
+    fs.unlinkSync(RESTART_REQUEST_FILE);
+    console.log('[claude-to-im] Applying deferred restart after idle drain');
+    void shutdown('deferred restart');
+  }, 1000);
+  restartTimer.unref();
 
   // Graceful shutdown
   let shuttingDown = false;

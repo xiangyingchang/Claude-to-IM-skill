@@ -32,8 +32,11 @@ export interface Config {
   weixinBaseUrl?: string;
   weixinCdnBaseUrl?: string;
   weixinMediaEnabled?: boolean;
+  weixinAllowedUsers?: string[];
   // Auto-approve all tool permission requests without user confirmation
   autoApprove?: boolean;
+  // Restrict auto-approve to these chatIds. Empty/undefined = all chats (legacy).
+  autoApproveChats?: string[];
 }
 
 export const CTI_HOME = process.env.CTI_HOME || path.join(os.homedir(), ".claude-to-im");
@@ -113,7 +116,9 @@ export function loadConfig(): Config {
     weixinMediaEnabled: env.has("CTI_WEIXIN_MEDIA_ENABLED")
       ? env.get("CTI_WEIXIN_MEDIA_ENABLED") === "true"
       : undefined,
+    weixinAllowedUsers: splitCsv(env.get("CTI_WEIXIN_ALLOWED_USERS")),
     autoApprove: env.get("CTI_AUTO_APPROVE") === "true",
+    autoApproveChats: splitCsv(env.get("CTI_AUTO_APPROVE_CHATS")),
   };
 }
 
@@ -172,6 +177,12 @@ export function saveConfig(config: Config): void {
   out += formatEnvLine("CTI_WEIXIN_CDN_BASE_URL", config.weixinCdnBaseUrl);
   if (config.weixinMediaEnabled !== undefined)
     out += formatEnvLine("CTI_WEIXIN_MEDIA_ENABLED", String(config.weixinMediaEnabled));
+  out += formatEnvLine(
+    "CTI_WEIXIN_ALLOWED_USERS",
+    config.weixinAllowedUsers?.join(",")
+  );
+  if (config.autoApproveChats)
+    out += formatEnvLine("CTI_AUTO_APPROVE_CHATS", config.autoApproveChats.join(","));
 
   fs.mkdirSync(CTI_HOME, { recursive: true });
   const tmpPath = CONFIG_PATH + ".tmp";
@@ -182,6 +193,67 @@ export function saveConfig(config: Config): void {
 export function maskSecret(value: string): string {
   if (value.length <= 4) return "****";
   return "*".repeat(value.length - 4) + value.slice(-4);
+}
+
+/**
+ * Read a key from the process env first, then config.env. Used by the model
+ * list helpers, which run before/independently of loadConfig().
+ */
+function envOrConfig(key: string): string | undefined {
+  if (process.env[key]) return process.env[key];
+  try {
+    return parseEnvFile(fs.readFileSync(CONFIG_PATH, "utf-8")).get(key);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Where /model gets its selectable rows.
+ *   picker  — `modelPicker.options` in the Claude Code settings.json (default)
+ *   gateway — an OpenAI-style `/v1/models` endpoint (CTI_MODEL_GATEWAY_URL)
+ */
+export function modelSource(): 'picker' | 'gateway' {
+  return envOrConfig("CTI_MODEL_SOURCE") === "gateway" ? "gateway" : "picker";
+}
+
+/**
+ * Read `modelPicker.options` from the Claude Code settings file.
+ *
+ * These are the rows shown by `/model`, with the labels the user actually
+ * picked in. The config dir defaults to ~/.claude and can be pointed at a
+ * different Claude Code build with CTI_MODEL_CONFIG_DIR. Returns an empty
+ * array when the file is missing or has no picker configured, in which case
+ * /status falls back to the built-in catalog name.
+ */
+export function loadModelPickerOptions(): unknown[] {
+  const dir = envOrConfig("CTI_MODEL_CONFIG_DIR") || path.join(os.homedir(), ".claude");
+  try {
+    const raw = fs.readFileSync(path.join(dir, "settings.json"), "utf-8");
+    const settings = JSON.parse(raw) as { modelPicker?: { options?: unknown } };
+    const options = settings.modelPicker?.options;
+    return Array.isArray(options) ? options : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Ask the model gateway what it serves (CTI_MODEL_GATEWAY_URL, e.g.
+ * http://127.0.0.1:8080/v1/models). Returns an empty array when unset or
+ * unreachable — the caller then falls back to accepting bare `claude-*` names.
+ */
+export async function loadGatewayModels(): Promise<unknown[]> {
+  const url = envOrConfig("CTI_MODEL_GATEWAY_URL");
+  if (!url) return [];
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
+    if (!res.ok) return [];
+    const body = (await res.json()) as { data?: unknown };
+    return Array.isArray(body.data) ? body.data : [];
+  } catch {
+    return [];
+  }
 }
 
 export function configToSettings(config: Config): Map<string, string> {
@@ -270,6 +342,8 @@ export function configToSettings(config: Config): Map<string, string> {
     m.set("bridge_weixin_base_url", config.weixinBaseUrl);
   if (config.weixinCdnBaseUrl)
     m.set("bridge_weixin_cdn_base_url", config.weixinCdnBaseUrl);
+  if (config.weixinAllowedUsers)
+    m.set("bridge_weixin_allowed_users", config.weixinAllowedUsers.join(","));
 
   // ── Defaults ──
   // Upstream keys: bridge_default_work_dir, bridge_default_model, default_model
@@ -280,5 +354,35 @@ export function configToSettings(config: Config): Map<string, string> {
   }
   m.set("bridge_default_mode", config.defaultMode);
 
+  // Rows shown by Claude Code's /model picker, so /status can report the model
+  // under the label the user picked. Stored as JSON; empty when the settings
+  // file has no picker.
+  const pickerOptions = loadModelPickerOptions();
+  if (pickerOptions.length > 0) {
+    m.set("bridge_model_options", JSON.stringify(pickerOptions));
+  }
+
+  // Where /model's rows come from, and the optional subset to offer over IM.
+  m.set("bridge_model_source", modelSource());
+  const preferred = envOrConfig("CTI_MODEL_CHOICES");
+  if (preferred) m.set("bridge_model_choices", preferred);
+
+  return m;
+}
+
+/**
+ * Seed the model lists /model can offer. Async because the gateway source is
+ * fetched over HTTP; called once at startup, before the bridge accepts
+ * messages.
+ */
+export async function buildModelChoiceSettings(): Promise<Map<string, string>> {
+  const m = new Map<string, string>();
+  if (modelSource() === 'gateway') {
+    const models = await loadGatewayModels();
+    if (models.length > 0) m.set('bridge_gateway_models', JSON.stringify(models));
+    return m;
+  }
+  const picker = loadModelPickerOptions();
+  if (picker.length > 0) m.set('bridge_model_options', JSON.stringify(picker));
   return m;
 }

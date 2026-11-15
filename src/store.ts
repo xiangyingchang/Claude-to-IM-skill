@@ -210,9 +210,15 @@ export class JsonFileStore implements BridgeStore {
     const key = `${data.channelType}:${data.chatId}`;
     const existing = this.bindings.get(key);
     if (existing) {
+      // Rebinding to a different session must not inherit the old one's SDK
+      // session id: resuming it would load a transcript that belongs to
+      // another conversation. /new passes sdkSessionId:'' for exactly this
+      // reason, so honour it instead of dropping it on the floor.
+      const switchingSession = existing.codepilotSessionId !== data.codepilotSessionId;
       const updated: ChannelBinding = {
         ...existing,
         codepilotSessionId: data.codepilotSessionId,
+        sdkSessionId: data.sdkSessionId ?? (switchingSession ? '' : existing.sdkSessionId),
         workingDirectory: data.workingDirectory,
         model: data.model,
         updatedAt: now(),
@@ -226,7 +232,7 @@ export class JsonFileStore implements BridgeStore {
       channelType: data.channelType,
       chatId: data.chatId,
       codepilotSessionId: data.codepilotSessionId,
-      sdkSessionId: '',
+      sdkSessionId: data.sdkSessionId ?? '',
       workingDirectory: data.workingDirectory,
       model: data.model,
       mode: (this.settings.get('bridge_default_mode') as 'code' | 'plan' | 'ask') || 'code',

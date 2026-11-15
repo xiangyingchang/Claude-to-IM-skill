@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { maskSecret, configToSettings, type Config } from '../config.js';
+import { maskSecret, configToSettings, loadModelPickerOptions, type Config } from '../config.js';
 
 // ── maskSecret ──
 
@@ -208,5 +208,22 @@ describe('loadConfig/saveConfig round-trip', () => {
     assert.equal(m.get('bridge_feishu_enabled'), 'false');
     assert.equal(m.get('bridge_qq_enabled'), 'false');
     assert.equal(m.get('bridge_weixin_enabled'), 'false');
+  });
+});
+
+// ── bridge_model_options seeding ──
+//
+// /status reports the model under its /model picker label, which the host
+// reads from the Claude Code settings.json and seeds into the store.
+
+describe('bridge_model_options', () => {
+  it('seeds the picker rows the /status label lookup needs', () => {
+    const options = loadModelPickerOptions();
+    // A settings file may have no picker; any rows present must be well-formed.
+    assert.ok(Array.isArray(options));
+    for (const opt of options) {
+      assert.equal(typeof (opt as { label?: unknown }).label, 'string');
+      assert.equal(typeof (opt as { model?: unknown }).model, 'string');
+    }
   });
 });
